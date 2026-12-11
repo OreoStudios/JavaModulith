@@ -23,11 +23,12 @@ public final class ModuleRuntime implements AutoCloseable {
 
     private ModuleRuntime(List<ModuleDescriptor> order,
         Map<String, Function<ModuleContext, ? extends ModulithModule>> factories,
-        Map<Class<?>, Object> external, Logger logger, Executor executor, EventJournal journal, Set<String> namedInstances, ModuleConfigurationProvider configurations) {
+        Map<Class<?>, Object> external, Logger logger, Executor executor, EventJournal journal, Set<String> namedInstances, ModuleConfigurationProvider configurations, List<EventPayloadCodec<?>> codecs) {
         this.namedInstances = Set.copyOf(namedInstances);
         this.configurations = configurations;
         this.order=order; this.factories=Map.copyOf(factories); this.external=Map.copyOf(external);
         this.logger=logger; this.journal=journal; this.events=new EventBus(executor,journal);
+        codecs.forEach(this.events::registerCodec);
         order.forEach(d -> states.put(d.id(), ModuleState.DISCOVERED));
     }
     public static Builder builder() { return new Builder(); }
@@ -195,6 +196,7 @@ public final class ModuleRuntime implements AutoCloseable {
         private Logger logger=Logger.getLogger("JavaModulith");
         private Executor executor=ForkJoinPool.commonPool();
         private EventJournal journal=EventJournal.noop();
+        private final List<EventPayloadCodec<?>> codecs = new ArrayList<>();
         private ModuleConfigurationProvider configurations = ModuleConfigurationProvider.none();
         private final Set<Class<? extends ModulithModule>> injected = new HashSet<>();
         public Builder module(Class<? extends ModulithModule> type) {
@@ -263,6 +265,7 @@ public final class ModuleRuntime implements AutoCloseable {
         public Builder logger(Logger logger) { this.logger=Objects.requireNonNull(logger); return this; }
         public Builder eventExecutor(Executor executor) { this.executor=Objects.requireNonNull(executor); return this; }
         public Builder configurationProvider(ModuleConfigurationProvider provider) { this.configurations=Objects.requireNonNull(provider); return this; }
+        public Builder eventCodec(EventPayloadCodec<?> codec) { codecs.add(Objects.requireNonNull(codec)); return this; }
         public Builder eventJournal(EventJournal journal) { this.journal=Objects.requireNonNull(journal); return this; }
         public ModuleRuntime build() {
             List<ModuleDescriptor> descriptors = new ArrayList<>();
@@ -295,7 +298,7 @@ public final class ModuleRuntime implements AutoCloseable {
                 includeTransitive(targetModule, indexed, needed);
                 ordered = ordered.stream().filter(module -> needed.contains(module.id())).toList();
             }
-            return new ModuleRuntime(ordered,byId,external,logger,executor,journal,bindings.keySet(),configurations);
+            return new ModuleRuntime(ordered,byId,external,logger,executor,journal,bindings.keySet(),configurations,codecs);
         }
         public ModuleRuntime start() { return build().start(); }
 

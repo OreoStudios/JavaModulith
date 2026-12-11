@@ -9,6 +9,8 @@ public final class EventBus {
     private final ConcurrentHashMap<Class<?>, CopyOnWriteArrayList<Handler>> handlers = new ConcurrentHashMap<>();
     private final Executor executor;
     private final EventJournal journal;
+    private final ConcurrentHashMap<String, EventPayloadCodec<?>> codecs = new ConcurrentHashMap<>();
+    private static final String CODEC_PREFIX = "javamodulith-codec-v1:";
     private final AtomicLong eventsPublished = new AtomicLong();
     private final AtomicLong handlersCompleted = new AtomicLong();
     private final AtomicLong handlersFailed = new AtomicLong();
@@ -16,6 +18,47 @@ public final class EventBus {
     public EventBus() { this(ForkJoinPool.commonPool(), EventJournal.noop()); }
     public EventBus(Executor executor, EventJournal journal) {
         this.executor = Objects.requireNonNull(executor); this.journal = Objects.requireNonNull(journal);
+    }
+    public void registerCodec(EventPayloadCodec<?> codec) {
+        Objects.requireNonNull(codec);
+        if (codecs.putIfAbsent(codec.eventType().getName(), codec) != null)
+            throw new ModulithException("Duplicate event codec: " + codec.eventType().getName());
+    }
+    private static <T> String encode(EventPayloadCodec<T> codec, Object event) {
+        return CODEC_PREFIX + Objects.requireNonNull(codec.encode(codec.eventType().cast(event)));
+    }
+    /** Replay failed entries only; pending publications may still be in flight.
+     * Call off any event executor/render thread. Handlers must be idempotent.
+     */
+    public synchronized EventRecoveryReport recoverFailed(int limit) {
+        if (limit < 1) throw new IllegalArgumentException("Positive recovery limit required");
+        int completed = 0, failed = 0, skipped = 0;
+        for (FailedEventPublication publication : journal.failedPublications()) {
+            if (completed + failed >= limit) break;
+            EventPayloadCodec<?> codec = codecs.get(publication.eventType());
+            if (codec == null || publication.payload() == null || !publication.payload().startsWith(CODEC_PREFIX)) {
+                skipped++; continue;
+            }
+            List<Handler> matched = new ArrayList<>();
+            handlers.forEach((type, registered) -> {
+                if (type.isAssignableFrom(codec.eventType()))
+                    registered.stream().filter(h -> h.id().equals(publication.listenerId())).forEach(matched::add);
+            });
+            if (matched.size() != 1) { skipped++; continue; }
+            if (!journal.claimFailed(publication.id())) { skipped++; continue; }
+            try {
+                Object event = codec.eventType().cast(Objects.requireNonNull(codec.decode(publication.payload().substring(CODEC_PREFIX.length()))));
+                invokeHandler(matched.getFirst(), event).join();
+            } catch (RuntimeException error) {
+                journal.fail(publication.id(), unwrap(error).toString());
+                handlersFailed.incrementAndGet();
+                failed++; continue;
+            }
+            journal.complete(publication.id());
+            handlersCompleted.incrementAndGet();
+            completed++;
+        }
+        return new EventRecoveryReport(completed, failed, skipped);
     }
     public <E> Subscription subscribe(Class<E> type, Consumer<? super E> consumer) {
         return subscribe(type, "consumer-" + consumerIds.incrementAndGet(), EventDelivery.SYNC, consumer);
@@ -105,7 +148,15 @@ public final class EventBus {
         });
     }
     private CompletableFuture<Void> deliver(Handler handler, Object event) {
-        UUID id = journal.begin(event.getClass().getName(), handler.id(), event.toString());
+        EventPayloadCodec<?> codec = codecs.get(event.getClass().getName());
+        String payload = codec == null ? event.toString() : encode(codec, event);
+        UUID id = journal.begin(event.getClass().getName(), handler.id(), payload);
+        return invokeHandler(handler, event).whenComplete((ignored, error) -> {
+            if (error == null) { journal.complete(id); handlersCompleted.incrementAndGet(); }
+            else { journal.fail(id, unwrap(error).toString()); handlersFailed.incrementAndGet(); }
+        });
+    }
+    private CompletableFuture<Void> invokeHandler(Handler handler, Object event) {
         CompletableFuture<Void> future;
         if (handler.delivery() == EventDelivery.ASYNC) {
             try {
@@ -116,10 +167,7 @@ public final class EventBus {
             try { future = handler.invoke().apply(event).toCompletableFuture(); }
             catch (Throwable exception) { future = CompletableFuture.failedFuture(exception); }
         }
-        return future.whenComplete((ignored, error) -> {
-            if (error == null) { journal.complete(id); handlersCompleted.incrementAndGet(); }
-            else { journal.fail(id, unwrap(error).toString()); handlersFailed.incrementAndGet(); }
-        });
+        return future;
     }
     private static Throwable unwrap(Throwable throwable) {
         while (throwable instanceof CompletionException && throwable.getCause() != null) throwable = throwable.getCause();

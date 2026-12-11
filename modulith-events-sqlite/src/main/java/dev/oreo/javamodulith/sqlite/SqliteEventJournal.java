@@ -1,5 +1,6 @@
 package dev.oreo.javamodulith.sqlite;
 import dev.oreo.javamodulith.core.EventJournal;
+import dev.oreo.javamodulith.core.FailedEventPublication;
 import java.nio.file.*;
 import java.sql.*;
 import java.time.Instant;
@@ -61,6 +62,19 @@ public final class SqliteEventJournal implements EventJournal {
         } catch (SQLException exception) { throw new IllegalStateException("Cannot read publications",exception); }
         return List.copyOf(output);
     }
+    @Override public List<FailedEventPublication> failedPublications() {
+        return incomplete().stream().filter(p -> "FAILED".equals(p.status()))
+                .map(p -> new FailedEventPublication(p.id(), p.eventType(), p.listenerId(), p.payload())).toList();
+    }
+
+    @Override public boolean claimFailed(UUID id) {
+        try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(
+                "UPDATE event_publications SET status='PENDING', finished_at=NULL, error=NULL WHERE id=? AND status='FAILED'")) {
+            statement.setString(1, id.toString());
+            return statement.executeUpdate() == 1;
+        } catch (SQLException ex) { throw new IllegalStateException("Cannot claim publication " + id, ex); }
+    }
+
     public record Publication(UUID id,String eventType,String listenerId,String payload,String status,
                               String createdAt,String finishedAt,String error) { }
 }
