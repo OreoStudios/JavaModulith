@@ -24,7 +24,7 @@ subprojects {
         apply(plugin = "maven-publish")
         extensions.configure<PublishingExtension> {
             publications {
-                create<MavenPublication>("mavenJava") {
+                if (project.name != "modulith-gradle-plugin") create<MavenPublication>("mavenJava") {
                     from(components["java"])
                     pom {
                         name.set("JavaModulith - ${project.name}")
