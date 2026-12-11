@@ -25,4 +25,6 @@ public @interface ApplicationModule {
     String[] allowedDependencies() default {};
     /** Legacy alias retained for compatibility with type-based modules. */
     String[] dependencies() default {};
+    /** Opt in to module-owned configuration. */
+    boolean configuration() default false;
 }

@@ -10,12 +10,18 @@ public final class ModuleContext {
     private final Map<Class<?>, Object> external;
     private final Logger logger;
     private final boolean scopedListenerIds;
+    private final ModuleConfiguration configuration;
     ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
                   Map<Class<?>, Object> external, Logger logger) {
         this(id, services, events, lifecycle, external, logger, false);
     }
     ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
                   Map<Class<?>, Object> external, Logger logger, boolean scopedListenerIds) {
+        this(id, services, events, lifecycle, external, logger, scopedListenerIds, ModuleConfiguration.empty());
+    }
+    ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
+                  Map<Class<?>, Object> external, Logger logger, boolean scopedListenerIds, ModuleConfiguration configuration) {
+        this.configuration = Objects.requireNonNull(configuration);
         this.scopedListenerIds = scopedListenerIds;
         this.id=id; this.services=services; this.events=events; this.lifecycle=lifecycle; this.external=external; this.logger=logger;
     }
@@ -24,6 +30,9 @@ public final class ModuleContext {
     public EventBus events() { return events; }
     public LifecycleScope lifecycle() { return lifecycle; }
     public Logger logger() { return logger; }
+    public ModuleConfiguration config() { return configuration; }
+    public <T extends Record> T config(Class<T> type) { return TypedModuleConfiguration.read(configuration, type); }
+    boolean hasExternal(Class<?> type) { return external.containsKey(type); }
     public <T> T external(Class<T> type) {
         Object obj = external.get(Objects.requireNonNull(type));
         if (obj == null) throw new ModulithException("External service not provided: " + type.getName());
