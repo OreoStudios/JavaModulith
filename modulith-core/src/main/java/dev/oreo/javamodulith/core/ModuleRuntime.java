@@ -13,6 +13,7 @@ public final class ModuleRuntime implements AutoCloseable {
     private final Logger logger;
     private final EventJournal journal;
     private final EventBus events;
+    private final Map<String, Long> moduleStarts = new HashMap<>(), moduleStops = new HashMap<>(), startupNanos = new HashMap<>();
     private final Set<String> namedInstances;
     private final ModuleConfigurationProvider configurations;
     private final ConcurrentHashMap<ServiceKey<?>, ModuleServices.ServiceEntry> services = new ConcurrentHashMap<>();
@@ -48,6 +49,7 @@ public final class ModuleRuntime implements AutoCloseable {
         }
     }
     private void startOne(ModuleDescriptor descriptor) {
+        long startNanos = System.nanoTime();
         states.put(descriptor.id(), ModuleState.STARTING);
         LifecycleScope scope = new LifecycleScope();
         ModuleServices moduleServices = new ModuleServices(descriptor.id(), descriptor.parsedDependencies(), descriptor.modulePackage(), services);
@@ -63,6 +65,8 @@ public final class ModuleRuntime implements AutoCloseable {
             context.listen(instance);
             running.put(descriptor.id(), new Running(descriptor, instance, scope, context));
             states.put(descriptor.id(), ModuleState.RUNNING);
+            moduleStarts.merge(descriptor.id(), 1L, Long::sum);
+            startupNanos.put(descriptor.id(), System.nanoTime() - startNanos);
             logger.info(() -> "[JavaModulith] Started " + descriptor.id());
         } catch (Exception exception) {
             states.put(descriptor.id(), ModuleState.FAILED);
@@ -171,6 +175,7 @@ public final class ModuleRuntime implements AutoCloseable {
             running.remove(id);
             services.entrySet().removeIf(entry -> entry.getValue().owner().equals(id));
             states.put(id, ModuleState.STOPPED);
+            moduleStops.merge(id, 1L, Long::sum);
         }
         if (failure != null) throw failure;
     }
@@ -181,6 +186,12 @@ public final class ModuleRuntime implements AutoCloseable {
         return new RuntimeDiagnostics(states(),order.stream().map(ModuleDescriptor::id).toList(),services.size(),
             events.eventsPublished(),events.handlersCompleted(),events.handlersFailed(),journal.incompleteCount());
     }
+    public synchronized ModulithMetrics metrics() {
+        return new ModulithMetrics(events.eventsPublished(), events.handlersInvoked(), events.handlersCompleted(), events.handlersFailed(),
+            moduleStarts, moduleStops, startupNanos);
+    }
+    public String architectureJson() { return ModuleArchitectureReport.json(order); }
+    public String architectureMarkdown() { return ModuleArchitectureReport.markdown(order); }
     public String graphMermaid() { return ModuleGraphExporter.mermaid(order); }
     public String graphGraphviz() { return ModuleGraphExporter.graphviz(order); }
     @Override public void close() { stop(); }
@@ -229,6 +240,14 @@ public final class ModuleRuntime implements AutoCloseable {
             ModuleDescriptor d = bound.descriptor();
             bindings.put(id, new Bound(new ModuleDescriptor(id, List.of(selectors), d.implementation(), d.modulePackage()), bound.factory()));
             return this;
+        }
+        public Builder discoverContributors(ClassLoader loader) {
+            ServiceLoader.load(ModuleContributor.class, Objects.requireNonNull(loader))
+                .forEach(contributor -> modules(contributor.modules()));
+            return this;
+        }
+        public Builder discoverContributors() {
+            return discoverContributors(Thread.currentThread().getContextClassLoader());
         }
         public Builder modules(Collection<Class<? extends ModulithModule>> types) { types.forEach(this::module); return this; }
 
