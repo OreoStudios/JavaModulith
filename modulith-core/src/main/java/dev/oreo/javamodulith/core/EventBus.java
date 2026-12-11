@@ -12,6 +12,7 @@ public final class EventBus {
     private final ConcurrentHashMap<String, EventPayloadCodec<?>> codecs = new ConcurrentHashMap<>();
     private static final String CODEC_PREFIX = "javamodulith-codec-v1:";
     private final AtomicLong eventsPublished = new AtomicLong();
+    private final AtomicLong handlersInvoked = new AtomicLong();
     private final AtomicLong handlersCompleted = new AtomicLong();
     private final AtomicLong handlersFailed = new AtomicLong();
     private final AtomicInteger consumerIds = new AtomicInteger();
@@ -157,6 +158,7 @@ public final class EventBus {
         });
     }
     private CompletableFuture<Void> invokeHandler(Handler handler, Object event) {
+        handlersInvoked.incrementAndGet();
         CompletableFuture<Void> future;
         if (handler.delivery() == EventDelivery.ASYNC) {
             try {
@@ -174,6 +176,7 @@ public final class EventBus {
         return throwable;
     }
     public long eventsPublished() { return eventsPublished.get(); }
+    public long handlersInvoked() { return handlersInvoked.get(); }
     public long handlersCompleted() { return handlersCompleted.get(); }
     public long handlersFailed() { return handlersFailed.get(); }
     @FunctionalInterface public interface Subscription extends AutoCloseable { @Override void close(); }
