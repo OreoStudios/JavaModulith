@@ -3,24 +3,27 @@ import java.lang.reflect.*;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.function.Supplier;
+import java.util.function.Function;
 import java.util.logging.*;
 /** Platform-independent application orchestrator. Explicit module registration, deterministic lifecycle. */
 public final class ModuleRuntime implements AutoCloseable {
     private final List<ModuleDescriptor> order;
-    private final Map<String, Supplier<? extends ModulithModule>> factories;
+    private final Map<String, Function<ModuleContext, ? extends ModulithModule>> factories;
     private final Map<Class<?>, Object> external;
     private final Logger logger;
     private final EventJournal journal;
     private final EventBus events;
-    private final ConcurrentHashMap<Class<?>, ModuleServices.ServiceEntry> services = new ConcurrentHashMap<>();
+    private final Set<String> namedInstances;
+    private final ConcurrentHashMap<ServiceKey<?>, ModuleServices.ServiceEntry> services = new ConcurrentHashMap<>();
     private final LinkedHashMap<String, Running> running = new LinkedHashMap<>();
     private final LinkedHashMap<String, ModuleState> states = new LinkedHashMap<>();
     private boolean started;
     private boolean stopped;
 
     private ModuleRuntime(List<ModuleDescriptor> order,
-        Map<String, Supplier<? extends ModulithModule>> factories,
-        Map<Class<?>, Object> external, Logger logger, Executor executor, EventJournal journal) {
+        Map<String, Function<ModuleContext, ? extends ModulithModule>> factories,
+        Map<Class<?>, Object> external, Logger logger, Executor executor, EventJournal journal, Set<String> namedInstances) {
+        this.namedInstances = Set.copyOf(namedInstances);
         this.order=order; this.factories=Map.copyOf(factories); this.external=Map.copyOf(external);
         this.logger=logger; this.journal=journal; this.events=new EventBus(executor,journal);
         order.forEach(d -> states.put(d.id(), ModuleState.DISCOVERED));
@@ -46,9 +49,9 @@ public final class ModuleRuntime implements AutoCloseable {
         LifecycleScope scope = new LifecycleScope();
         ModuleServices moduleServices = new ModuleServices(descriptor.id(), descriptor.parsedDependencies(), descriptor.modulePackage(), services);
         ModuleContext context = new ModuleContext(descriptor.id(), moduleServices, events, scope, external,
-            Logger.getLogger(logger.getName()+"."+descriptor.id()));
+            Logger.getLogger(logger.getName()+"."+descriptor.id()), namedInstances.contains(descriptor.id()));
         try {
-            ModulithModule instance = Objects.requireNonNull(factories.get(descriptor.id()).get(), "module factory returned null");
+            ModulithModule instance = Objects.requireNonNull(factories.get(descriptor.id()).apply(context), "module factory returned null");
             // Ensure services, scope, and listener registrations are rolled back if start() fails.
             instance.start(context);
             context.listen(instance);
@@ -62,6 +65,45 @@ public final class ModuleRuntime implements AutoCloseable {
             throw new ModulithException("Failed to start module: " + descriptor.id(), exception);
         }
     }
+    /** Start a stopped instance after all required providers are running. */
+    public synchronized void start(String id) {
+        requireActive();
+        ModuleDescriptor descriptor = descriptor(id);
+        if (states.get(id) == ModuleState.RUNNING) return;
+        if (states.get(id) == ModuleState.STARTING || states.get(id) == ModuleState.STOPPING)
+            throw new ModulithException("Module is transitioning: " + id);
+        for (ModuleDependency dep : descriptor.parsedDependencies()) {
+            if (states.get(dep.moduleId()) != ModuleState.RUNNING)
+                throw new ModuleDependencyException("Required provider is not running: " + dep.moduleId());
+        }
+        startOne(descriptor);
+    }
+    /** Stop only the selected module; reject if a running dependent requires it. */
+    public synchronized void stop(String id) {
+        requireActive();
+        descriptor(id);
+        if (states.get(id) == ModuleState.STARTING || states.get(id) == ModuleState.STOPPING)
+            throw new ModulithException("Module is transitioning: " + id);
+        if (!running.containsKey(id)) return;
+        for (Running other : running.values()) {
+            if (other.descriptor().parsedDependencies().stream().anyMatch(dep -> dep.moduleId().equals(id)))
+                throw new ModuleDependencyException("Running module " + other.descriptor().id() + " requires " + id);
+        }
+        stopOne(running.get(id));
+    }
+    public synchronized void restart(String id) {
+        requireActive();
+        descriptor(id);
+        stop(id);
+        start(id);
+    }
+    private void requireActive() {
+        if (!started || stopped) throw new ModulithException("Runtime is not running");
+    }
+    private ModuleDescriptor descriptor(String id) {
+        return order.stream().filter(d -> d.id().equals(id)).findFirst()
+            .orElseThrow(() -> new ModulithException("Unknown module: " + id));
+    }
     public synchronized void stop() {
         if (stopped) return;
         stopped=true;
@@ -73,21 +115,30 @@ public final class ModuleRuntime implements AutoCloseable {
         Collections.reverse(reverse);
         RuntimeException failure=null;
         for (Running one : reverse) {
-            String id=one.descriptor().id();
-            states.put(id,ModuleState.STOPPING);
-            try { one.instance().stop(); }
-            catch (Exception exception) {
-                logger.log(Level.WARNING, "Error stopping " + id, exception);
-                RuntimeException wrapped = new ModulithException("Failed to stop " + id,exception);
-                if (failure == null) failure=wrapped; else failure.addSuppressed(wrapped);
-            }
-            try { one.scope().close(); }
+            try { stopOne(one); }
             catch (RuntimeException exception) {
-                if (failure == null) failure=exception; else failure.addSuppressed(exception);
+                if (failure == null) failure = exception; else failure.addSuppressed(exception);
             }
-            states.put(id,ModuleState.STOPPED);
         }
-        running.clear(); services.clear();
+        if (failure != null) throw failure;
+    }
+    private void stopOne(Running one) {
+        String id = one.descriptor().id();
+        states.put(id, ModuleState.STOPPING);
+        RuntimeException failure = null;
+        try { one.instance().stop(); }
+        catch (Exception exception) {
+            logger.log(Level.WARNING, "Error stopping " + id, exception);
+            failure = new ModulithException("Failed to stop " + id, exception);
+        }
+        try { one.scope().close(); }
+        catch (RuntimeException exception) {
+            if (failure == null) failure = exception; else failure.addSuppressed(exception);
+        } finally {
+            running.remove(id);
+            services.entrySet().removeIf(entry -> entry.getValue().owner().equals(id));
+            states.put(id, ModuleState.STOPPED);
+        }
         if (failure != null) throw failure;
     }
     public synchronized Map<String, ModuleState> states() { return Map.copyOf(states); }
@@ -105,6 +156,8 @@ public final class ModuleRuntime implements AutoCloseable {
     public static final class Builder {
         private final LinkedHashMap<Class<? extends ModulithModule>,Supplier<? extends ModulithModule>> factories = new LinkedHashMap<>();
         private final LinkedHashMap<String,PackageModuleDiscovery.DiscoveredModule> discovered = new LinkedHashMap<>();
+        private final LinkedHashMap<String, Bound> bindings = new LinkedHashMap<>();
+        private record Bound(ModuleDescriptor descriptor, Function<ModuleContext, ? extends ModulithModule> factory) {}
         private String targetModule;
         private final Map<Class<?>,Object> external = new LinkedHashMap<>();
         private Logger logger=Logger.getLogger("JavaModulith");
@@ -114,6 +167,27 @@ public final class ModuleRuntime implements AutoCloseable {
         public Builder module(Class<? extends ModulithModule> type, Supplier<? extends ModulithModule> factory) {
             Objects.requireNonNull(type); Objects.requireNonNull(factory);
             if (factories.putIfAbsent(type,factory)!=null) throw new ModulithException("Module registered twice: "+type.getName());
+            return this;
+        }
+        /** Configure one parameterized instance using the declared module ID. */
+        public <P, M extends ModulithModule> Builder functor(Class<M> type, P parameters, ModuleFunctor<P, M> functor) {
+            return bind(describe(type).id(), type, parameters, functor);
+        }
+        /** Bind a named instance. Dependencies default to the module annotation. */
+        public <P, M extends ModulithModule> Builder bind(String id, Class<M> type, P parameters, ModuleFunctor<P, M> functor) {
+            Objects.requireNonNull(id); Objects.requireNonNull(functor);
+            ModuleDescriptor template = describe(type);
+            ModuleDescriptor descriptor = new ModuleDescriptor(id, template.dependencies(), type, template.modulePackage());
+            if (bindings.putIfAbsent(id, new Bound(descriptor, ctx -> functor.create(parameters, ctx))) != null)
+                throw new ModulithException("Duplicate binding: " + id);
+            return this;
+        }
+        /** Replace the declared dependencies of a binding with explicit instance selectors. */
+        public Builder dependsOn(String id, String... selectors) {
+            Bound bound = bindings.get(id);
+            if (bound == null) throw new ModulithException("Unknown binding: " + id);
+            ModuleDescriptor d = bound.descriptor();
+            bindings.put(id, new Bound(new ModuleDescriptor(id, List.of(selectors), d.implementation(), d.modulePackage()), bound.factory()));
             return this;
         }
         public Builder modules(Collection<Class<? extends ModulithModule>> types) { types.forEach(this::module); return this; }
@@ -153,17 +227,23 @@ public final class ModuleRuntime implements AutoCloseable {
         public Builder eventJournal(EventJournal journal) { this.journal=Objects.requireNonNull(journal); return this; }
         public ModuleRuntime build() {
             List<ModuleDescriptor> descriptors = new ArrayList<>();
-            Map<String, Supplier<? extends ModulithModule>> byId = new LinkedHashMap<>();
+            Map<String, Function<ModuleContext, ? extends ModulithModule>> byId = new LinkedHashMap<>();
             for (var entry : factories.entrySet()) {
                 ModuleDescriptor descriptor = describe(entry.getKey());
-                if (byId.putIfAbsent(descriptor.id(), entry.getValue()) != null)
+                if (byId.putIfAbsent(descriptor.id(), ctx -> entry.getValue().get()) != null)
                     throw new ModulithException("Duplicate module id: " + descriptor.id());
                 descriptors.add(descriptor);
             }
             for (var item : discovered.values()) {
                 ModuleDescriptor descriptor = item.descriptor();
-                if (byId.putIfAbsent(descriptor.id(), item.factory()) != null)
+                if (byId.putIfAbsent(descriptor.id(), ctx -> item.factory().get()) != null)
                     throw new ModulithException("Duplicate module id between explicit and discovered registration: " + descriptor.id());
+                descriptors.add(descriptor);
+            }
+            for (Bound bound : bindings.values()) {
+                ModuleDescriptor descriptor = bound.descriptor();
+                if (byId.putIfAbsent(descriptor.id(), bound.factory()) != null)
+                    throw new ModulithException("Duplicate module id: " + descriptor.id());
                 descriptors.add(descriptor);
             }
             List<ModuleDescriptor> ordered = ModuleGraph.validateAndSort(descriptors);
@@ -176,7 +256,7 @@ public final class ModuleRuntime implements AutoCloseable {
                 includeTransitive(targetModule, indexed, needed);
                 ordered = ordered.stream().filter(module -> needed.contains(module.id())).toList();
             }
-            return new ModuleRuntime(ordered,byId,external,logger,executor,journal);
+            return new ModuleRuntime(ordered,byId,external,logger,executor,journal,bindings.keySet());
         }
         public ModuleRuntime start() { return build().start(); }
 

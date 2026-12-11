@@ -43,7 +43,7 @@ class PackageModuleDiscoveryTest {
     }
 
     @Test void rootInterfaceIsPublicButInternalSubpackageIsNotByDefault() {
-        var registry = new java.util.concurrent.ConcurrentHashMap<Class<?>, ModuleServices.ServiceEntry>();
+        var registry = new java.util.concurrent.ConcurrentHashMap<ServiceKey<?>, ModuleServices.ServiceEntry>();
         ModuleServices owner = new ModuleServices("billing", List.of(), ROOT + ".billing", registry);
         owner.publish(BillingService.class, () -> 5);
         ModuleServices allowed = new ModuleServices("orders",
