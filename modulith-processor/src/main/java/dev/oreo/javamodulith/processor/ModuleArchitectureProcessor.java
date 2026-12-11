@@ -22,6 +22,10 @@ import javax.lang.model.element.PackageElement;
 import javax.lang.model.element.TypeElement;
 import javax.lang.model.type.TypeMirror;
 import javax.tools.Diagnostic;
+import javax.tools.StandardLocation;
+import java.io.IOException;
+import java.io.Writer;
+import java.util.Comparator;
 
 /**
  * Validates package-info.java based modules, optional named interfaces and legacy
@@ -129,8 +133,21 @@ public final class ModuleArchitectureProcessor extends AbstractProcessor {
             Set<String> complete = new HashSet<>();
             Set<String> visiting = new HashSet<>();
             for (Entry entry : modules.values()) visit(entry, visiting, complete);
+            if (!round.errorRaised() && !modules.isEmpty()) writeIndex();
         }
         return false;
+    }
+
+    /** Index explicit source declarations only; convention-only modules are discovered at runtime. */
+    private void writeIndex() {
+        try (Writer out = processingEnv.getFiler().createResource(StandardLocation.CLASS_OUTPUT, "",
+                "META-INF/java-modulith/modules.idx").openWriter()) {
+            for (Entry entry : modules.values().stream().sorted(Comparator.comparing(Entry::id)).toList()) {
+                out.write(entry.id() + "|" + entry.element().toString() + "|" + String.join(",", entry.dependencies()) + "\n");
+            }
+        } catch (IOException exception) {
+            processingEnv.getMessager().printMessage(Diagnostic.Kind.ERROR, "Cannot write JavaModulith index: " + exception);
+        }
     }
 
     private void visit(Entry entry, Set<String> visiting, Set<String> complete) {

@@ -8,6 +8,7 @@ include(
     "modulith-libgdx",
     "modulith-jme",
     "modulith-test",
+    "modulith-gradle-plugin",
     "modulith-observability",
     "example-app"
 )
