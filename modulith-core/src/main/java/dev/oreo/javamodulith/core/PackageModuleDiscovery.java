@@ -78,9 +78,15 @@ public final class PackageModuleDiscovery {
             }
 
             List<Class<? extends ModulithModule>> lifecycleTypes = new ArrayList<>();
+            List<Class<?>> components = new ArrayList<>();
             for (String binaryName : byDirectChild.get(child)) {
                 if (binaryName.endsWith(".package-info") || binaryName.endsWith(".module-info")) continue;
                 Class<?> type = load(binaryName, loader);
+                if (type.isAnnotationPresent(ModuleComponent.class)) {
+                    if (type.isInterface() || Modifier.isAbstract(type.getModifiers()) || ModulithModule.class.isAssignableFrom(type))
+                        throw new ModulithException("Invalid module component: " + type.getName());
+                    components.add(type);
+                }
                 if (ModulithModule.class.isAssignableFrom(type)
                         && !type.isInterface()
                         && !Modifier.isAbstract(type.getModifiers())
@@ -118,15 +124,20 @@ public final class PackageModuleDiscovery {
 
             modules.add(new DiscoveredModule(
                     new ModuleDescriptor(id, dependencies, implementation, packageName),
-                    packageName, supplier));
+                    packageName, supplier, components));
         });
         return List.copyOf(modules);
     }
 
     public record DiscoveredModule(
             ModuleDescriptor descriptor, String packageName,
-            Supplier<? extends ModulithModule> factory
-    ) { }
+            Supplier<? extends ModulithModule> factory, List<Class<?>> components
+    ) {
+        public DiscoveredModule { components = List.copyOf(components); }
+        public DiscoveredModule(ModuleDescriptor descriptor, String packageName, Supplier<? extends ModulithModule> factory) {
+            this(descriptor, packageName, factory, List.of());
+        }
+    }
 
     /** Allows a package containing only services/entities to be a module too. */
     public static final class EmptyModule implements ModulithModule { }

@@ -11,6 +11,7 @@ public final class ModuleContext {
     private final Logger logger;
     private final boolean scopedListenerIds;
     private final ModuleConfiguration configuration;
+    private final ModuleComponents components;
     ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
                   Map<Class<?>, Object> external, Logger logger) {
         this(id, services, events, lifecycle, external, logger, false);
@@ -21,15 +22,22 @@ public final class ModuleContext {
     }
     ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
                   Map<Class<?>, Object> external, Logger logger, boolean scopedListenerIds, ModuleConfiguration configuration) {
+        this(id, services, events, lifecycle, external, logger, scopedListenerIds, configuration, List.of());
+    }
+    ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
+                  Map<Class<?>, Object> external, Logger logger, boolean scopedListenerIds, ModuleConfiguration configuration,
+                  Collection<Class<?>> componentTypes) {
         this.configuration = Objects.requireNonNull(configuration);
         this.scopedListenerIds = scopedListenerIds;
         this.id=id; this.services=services; this.events=events; this.lifecycle=lifecycle; this.external=external; this.logger=logger;
+        this.components = new ModuleComponents(this, componentTypes);
     }
     public String moduleId() { return id; }
     public ModuleServices services() { return services; }
     public EventBus events() { return events; }
     public LifecycleScope lifecycle() { return lifecycle; }
     public Logger logger() { return logger; }
+    public ModuleComponents components() { return components; }
     public ModuleConfiguration config() { return configuration; }
     public <T extends Record> T config(Class<T> type) { return TypedModuleConfiguration.read(configuration, type); }
     boolean hasExternal(Class<?> type) { return external.containsKey(type); }

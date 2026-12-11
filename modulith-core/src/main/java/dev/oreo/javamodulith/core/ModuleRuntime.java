@@ -16,6 +16,8 @@ public final class ModuleRuntime implements AutoCloseable {
     private final Map<String, Long> moduleStarts = new HashMap<>(), moduleStops = new HashMap<>(), startupNanos = new HashMap<>();
     private final Set<String> namedInstances;
     private final ModuleConfigurationProvider configurations;
+    private final Map<String,List<Class<?>>> componentTypes;
+    private final ModuleCatalog catalog;
     private final ConcurrentHashMap<ServiceKey<?>, ModuleServices.ServiceEntry> services = new ConcurrentHashMap<>();
     private final LinkedHashMap<String, Running> running = new LinkedHashMap<>();
     private final LinkedHashMap<String, ModuleState> states = new LinkedHashMap<>();
@@ -24,9 +26,11 @@ public final class ModuleRuntime implements AutoCloseable {
 
     private ModuleRuntime(List<ModuleDescriptor> order,
         Map<String, Function<ModuleContext, ? extends ModulithModule>> factories,
-        Map<Class<?>, Object> external, Logger logger, Executor executor, EventJournal journal, Set<String> namedInstances, ModuleConfigurationProvider configurations, List<EventPayloadCodec<?>> codecs) {
+        Map<Class<?>, Object> external, Logger logger, Executor executor, EventJournal journal, Set<String> namedInstances, ModuleConfigurationProvider configurations, List<EventPayloadCodec<?>> codecs, Map<String,List<Class<?>>> componentTypes) {
         this.namedInstances = Set.copyOf(namedInstances);
         this.configurations = configurations;
+        this.componentTypes = Map.copyOf(componentTypes);
+        this.catalog = ModuleCatalog.of(order);
         this.order=order; this.factories=Map.copyOf(factories); this.external=Map.copyOf(external);
         this.logger=logger; this.journal=journal; this.events=new EventBus(executor,journal);
         codecs.forEach(this.events::registerCodec);
@@ -58,7 +62,8 @@ public final class ModuleRuntime implements AutoCloseable {
                 ? Objects.requireNonNull(configurations.load(descriptor), "configuration provider returned null")
                 : ModuleConfiguration.empty();
             ModuleContext context = new ModuleContext(descriptor.id(), moduleServices, events, scope, external,
-                Logger.getLogger(logger.getName()+"."+descriptor.id()), namedInstances.contains(descriptor.id()), config);
+                Logger.getLogger(logger.getName()+"."+descriptor.id()), namedInstances.contains(descriptor.id()), config, componentTypes.getOrDefault(descriptor.id(), List.of()));
+            context.components().initialize();
             ModulithModule instance = Objects.requireNonNull(factories.get(descriptor.id()).apply(context), "module factory returned null");
             // Ensure services, scope, and listener registrations are rolled back if start() fails.
             instance.start(context);
@@ -181,6 +186,7 @@ public final class ModuleRuntime implements AutoCloseable {
     }
     public synchronized Map<String, ModuleState> states() { return Map.copyOf(states); }
     public List<ModuleDescriptor> modules() { return order; }
+    public ModuleCatalog catalog() { return catalog; }
     public EventBus events() { return events; }
     public RuntimeDiagnostics diagnostics() {
         return new RuntimeDiagnostics(states(),order.stream().map(ModuleDescriptor::id).toList(),services.size(),
@@ -203,6 +209,14 @@ public final class ModuleRuntime implements AutoCloseable {
         private final LinkedHashMap<String, Bound> bindings = new LinkedHashMap<>();
         private record Bound(ModuleDescriptor descriptor, Function<ModuleContext, ? extends ModulithModule> factory) {}
         private String targetModule;
+        private final Map<String, LinkedHashSet<Class<?>>> components = new LinkedHashMap<>();
+        public Builder component(String moduleId, Class<?> type) {
+            Objects.requireNonNull(moduleId); Objects.requireNonNull(type);
+            if (!type.isAnnotationPresent(ModuleComponent.class) || type.isInterface() || Modifier.isAbstract(type.getModifiers()))
+                throw new ModulithException("Expected concrete @ModuleComponent: " + type.getName());
+            components.computeIfAbsent(moduleId, ignored -> new LinkedHashSet<>()).add(type);
+            return this;
+        }
         private final Map<Class<?>,Object> external = new LinkedHashMap<>();
         private Logger logger=Logger.getLogger("JavaModulith");
         private Executor executor=ForkJoinPool.commonPool();
@@ -243,7 +257,10 @@ public final class ModuleRuntime implements AutoCloseable {
         }
         public Builder discoverContributors(ClassLoader loader) {
             ServiceLoader.load(ModuleContributor.class, Objects.requireNonNull(loader))
-                .forEach(contributor -> modules(contributor.modules()));
+                .forEach(contributor -> {
+                    modules(contributor.modules());
+                    contributor.components().forEach((id, types) -> types.forEach(type -> component(id, type)));
+                });
             return this;
         }
         public Builder discoverContributors() {
@@ -291,13 +308,14 @@ public final class ModuleRuntime implements AutoCloseable {
             Map<String, Function<ModuleContext, ? extends ModulithModule>> byId = new LinkedHashMap<>();
             for (var entry : factories.entrySet()) {
                 ModuleDescriptor descriptor = describe(entry.getKey());
-                if (byId.putIfAbsent(descriptor.id(), ctx -> injected.contains(entry.getKey()) ? createInjected(entry.getKey(), ctx) : entry.getValue().get()) != null)
+                boolean inject = injected.contains(entry.getKey());
+                if (byId.putIfAbsent(descriptor.id(), ctx -> inject ? createInjected(entry.getKey(), ctx) : entry.getValue().get()) != null)
                     throw new ModulithException("Duplicate module id: " + descriptor.id());
                 descriptors.add(descriptor);
             }
             for (var item : discovered.values()) {
                 ModuleDescriptor descriptor = item.descriptor();
-                if (byId.putIfAbsent(descriptor.id(), ctx -> item.factory().get()) != null)
+                if (byId.putIfAbsent(descriptor.id(), ctx -> createInjected(descriptor.implementation(), ctx)) != null)
                     throw new ModulithException("Duplicate module id between explicit and discovered registration: " + descriptor.id());
                 descriptors.add(descriptor);
             }
@@ -307,6 +325,16 @@ public final class ModuleRuntime implements AutoCloseable {
                     throw new ModulithException("Duplicate module id: " + descriptor.id());
                 descriptors.add(descriptor);
             }
+            Map<String,List<Class<?>>> componentIndex = new LinkedHashMap<>();
+            for (var item : discovered.values()) {
+                componentIndex.put(item.descriptor().id(), item.components());
+            }
+            components.forEach((id, types) -> {
+                if (!byId.containsKey(id)) throw new ModulithException("Unknown component owner: " + id);
+                Set<Class<?>> all = new LinkedHashSet<>(componentIndex.getOrDefault(id, List.of()));
+                all.addAll(types);
+                componentIndex.put(id, List.copyOf(all));
+            });
             List<ModuleDescriptor> ordered = ModuleGraph.validateAndSort(descriptors);
             if (targetModule != null) {
                 Map<String,ModuleDescriptor> indexed = new LinkedHashMap<>();
@@ -317,7 +345,7 @@ public final class ModuleRuntime implements AutoCloseable {
                 includeTransitive(targetModule, indexed, needed);
                 ordered = ordered.stream().filter(module -> needed.contains(module.id())).toList();
             }
-            return new ModuleRuntime(ordered,byId,external,logger,executor,journal,bindings.keySet(),configurations,codecs);
+            return new ModuleRuntime(ordered,byId,external,logger,executor,journal,bindings.keySet(),configurations,codecs,componentIndex);
         }
         public ModuleRuntime start() { return build().start(); }
 
@@ -354,6 +382,8 @@ public final class ModuleRuntime implements AutoCloseable {
                 if (parameter == LifecycleScope.class) return context.lifecycle();
                 if (parameter == ModuleConfiguration.class) return context.config();
                 if (parameter == Logger.class) return context.logger();
+                if (parameter == ModuleComponents.class) return context.components();
+                if (context.components().has(parameter)) return context.components().require(parameter);
                 if (context.hasExternal(parameter)) return context.external(parameter);
                 return context.services().require(parameter);
             }).toArray();
