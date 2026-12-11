@@ -28,6 +28,9 @@ public final class EventBus {
         return () -> handlers.get(type).remove(handler);
     }
     public List<Subscription> register(Object listener) {
+        return register(listener, null);
+    }
+    List<Subscription> register(Object listener, String scope) {
         Objects.requireNonNull(listener);
         List<Subscription> subscriptions = new ArrayList<>();
         try {
@@ -40,6 +43,7 @@ public final class EventBus {
                 method.setAccessible(true);
                 Class<?> type = method.getParameterTypes()[0];
                 String id = annotation.id().isBlank() ? listener.getClass().getName()+"#"+method.getName()+"("+type.getName()+")" : annotation.id();
+                if (scope != null) id = scope + "::" + id;
                 Handler handler = new Handler(id, annotation.delivery(), event -> invoke(listener, method, event));
                 handlers.computeIfAbsent(type, ignored -> new CopyOnWriteArrayList<>()).add(handler);
                 subscriptions.add(() -> handlers.get(type).remove(handler));

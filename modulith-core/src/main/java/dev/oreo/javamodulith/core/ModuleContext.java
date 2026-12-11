@@ -9,8 +9,14 @@ public final class ModuleContext {
     private final LifecycleScope lifecycle;
     private final Map<Class<?>, Object> external;
     private final Logger logger;
+    private final boolean scopedListenerIds;
     ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
                   Map<Class<?>, Object> external, Logger logger) {
+        this(id, services, events, lifecycle, external, logger, false);
+    }
+    ModuleContext(String id, ModuleServices services, EventBus events, LifecycleScope lifecycle,
+                  Map<Class<?>, Object> external, Logger logger, boolean scopedListenerIds) {
+        this.scopedListenerIds = scopedListenerIds;
         this.id=id; this.services=services; this.events=events; this.lifecycle=lifecycle; this.external=external; this.logger=logger;
     }
     public String moduleId() { return id; }
@@ -24,5 +30,5 @@ public final class ModuleContext {
         return type.cast(obj);
     }
     /** Register a separate listener object, automatically unsubscribe when the owning module stops. */
-    public void listen(Object listener) { events.register(listener).forEach(subscription -> lifecycle.onClose(subscription::close)); }
+    public void listen(Object listener) { events.register(listener, scopedListenerIds ? id : null).forEach(subscription -> lifecycle.onClose(subscription::close)); }
 }
