@@ -7,6 +7,7 @@ import com.mongodb.client.model.Indexes;
 import com.mongodb.client.model.Sorts;
 import com.mongodb.client.model.Updates;
 import dev.oreo.javamodulith.core.EventJournal;
+import dev.oreo.javamodulith.core.FailedEventPublication;
 import java.util.ArrayList;
 import java.util.Date;
 import java.util.List;
@@ -91,6 +92,17 @@ public final class MongoEventJournal implements EventJournal {
                     doc.getDate("createdAt"), doc.getDate("finishedAt"), doc.getString("error")));
         }
         return List.copyOf(entries);
+    }
+
+    @Override public List<FailedEventPublication> failedPublications() {
+        return incomplete().stream().filter(p -> "FAILED".equals(p.status()))
+                .map(p -> new FailedEventPublication(p.id(), p.eventType(), p.listenerId(), p.payload())).toList();
+    }
+
+    @Override public boolean claimFailed(UUID id) {
+        return collection.updateOne(Filters.and(Filters.eq("_id", id.toString()), Filters.eq("status", "FAILED")),
+                Updates.combine(Updates.set("status", "PENDING"), Updates.unset("finishedAt"), Updates.unset("error")))
+                .getModifiedCount() == 1;
     }
 
     public record Publication(UUID id, String eventType, String listenerId,

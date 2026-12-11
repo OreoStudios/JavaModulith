@@ -1,6 +1,7 @@
 package dev.oreo.javamodulith.jdbc;
 
 import dev.oreo.javamodulith.core.EventJournal;
+import dev.oreo.javamodulith.core.FailedEventPublication;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -195,6 +196,19 @@ public final class JdbcEventJournal implements EventJournal {
         } catch (SQLException exception) {
             throw new IllegalStateException("Cannot purge completed JDBC event publications", exception);
         }
+    }
+
+    @Override public List<FailedEventPublication> failedPublications() {
+        return incomplete().stream().filter(p -> "FAILED".equals(p.status()))
+                .map(p -> new FailedEventPublication(p.id(), p.eventType(), p.listenerId(), p.payload())).toList();
+    }
+
+    @Override public boolean claimFailed(UUID id) {
+        String sql = "UPDATE " + tableName + " SET status='PENDING', finished_at=NULL, error_message=NULL WHERE id=? AND status='FAILED'";
+        try (Connection connection = open(); PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, id.toString());
+            return statement.executeUpdate() == 1;
+        } catch (SQLException ex) { throw new IllegalStateException("Cannot claim publication " + id, ex); }
     }
 
     public record Publication(
